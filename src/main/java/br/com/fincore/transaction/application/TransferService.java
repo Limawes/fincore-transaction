@@ -15,6 +15,7 @@ import java.time.Instant;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
@@ -62,10 +63,6 @@ public class TransferService {
         String currency = request.currency().toUpperCase(Locale.ROOT);
         String payloadHash = payloadHash(request.sourceAccountId(), request.destinationAccountId(),
                 amount, currency);
-        if (amount.compareTo(perTransferLimit) > 0) {
-            throw new TransferRejectedException("PER_TRANSFER_LIMIT_EXCEEDED",
-                    "The amount exceeds the per-transfer limit.");
-        }
 
         repository.lockIdempotencyKey(user.userId(), idempotencyKey);
         Optional<TransferRepository.IdempotencyRecord> existing =
@@ -81,13 +78,19 @@ public class TransferService {
             repository.deleteIdempotency(user.userId(), idempotencyKey);
         }
 
+        if (amount.compareTo(perTransferLimit) > 0) {
+            throw new TransferRejectedException("PER_TRANSFER_LIMIT_EXCEEDED",
+                    "The amount exceeds the per-transfer limit.");
+        }
+
         AccountDetails source = accountClient.findAccount(request.sourceAccountId(), authorization);
         AccountDetails destination = accountClient.findAccount(request.destinationAccountId(), authorization);
         validateAccounts(source, destination, amount, currency);
+
         reserveLimits(amount, currency);
 
         UUID transferId = UUID.randomUUID();
-        Instant createdAt = clock.instant();
+        Instant createdAt = clock.instant().truncatedTo(ChronoUnit.MICROS);
         repository.insertTransfer(transferId, user, request.sourceAccountId(),
                 request.destinationAccountId(), amount, currency, INITIAL_STATUS, createdAt);
         repository.insertIdempotency(user.userId(), idempotencyKey, payloadHash, transferId,

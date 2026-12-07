@@ -6,6 +6,7 @@ import br.com.fincore.transaction.application.TransferRejectedException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.MissingRequestHeaderException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
@@ -36,6 +37,16 @@ public class TransferExceptionHandler {
     ResponseEntity<ProblemDetail> invalidRequest(Exception exception) {
         return problem(HttpStatus.BAD_REQUEST, "Invalid request",
                 "The transfer request contains invalid values.", "INVALID_REQUEST");
+    }
+
+    @ExceptionHandler(MissingRequestHeaderException.class)
+    ResponseEntity<ProblemDetail> missingRequestHeader(MissingRequestHeaderException exception) {
+        if ("Idempotency-Key".equalsIgnoreCase(exception.getHeaderName())) {
+            return problem(HttpStatus.BAD_REQUEST, "Idempotency-Key required",
+                    "The Idempotency-Key header is required.", "IDEMPOTENCY_KEY_REQUIRED");
+        }
+        return problem(HttpStatus.BAD_REQUEST, "Invalid request",
+                "A required request header is missing.", "INVALID_REQUEST");
     }
 
     private ResponseEntity<ProblemDetail> problem(HttpStatus status, String title,

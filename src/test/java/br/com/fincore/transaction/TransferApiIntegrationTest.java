@@ -163,6 +163,8 @@ class TransferApiIntegrationTest {
 
         assertThat(accepted.statusCode()).isEqualTo(201);
         assertThat(response.statusCode()).as(response.body()).isEqualTo(400);
+        assertThat(objectMapper.readTree(response.body()).path("code").asText())
+                .isEqualTo("IDEMPOTENCY_KEY_REQUIRED");
     }
 
     @Test

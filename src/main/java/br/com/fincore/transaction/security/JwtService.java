@@ -31,14 +31,17 @@ public class JwtService {
                     .withAudience(audience)
                     .build()
                     .verify(token);
+            String subject = jwt.getSubject();
+            String customerIdClaim = jwt.getClaim("customerId").asString();
             if (!"USER".equals(jwt.getClaim("role").asString())
-                    || jwt.getSubject() == null
+                    || subject == null || subject.isBlank()
+                    || customerIdClaim == null || customerIdClaim.isBlank()
                     || jwt.getExpiresAt() == null
                     || !jwt.getExpiresAt().toInstant().isAfter(Instant.now())) {
                 return null;
             }
-            UUID userId = UUID.fromString(jwt.getSubject());
-            UUID customerId = UUID.fromString(jwt.getClaim("customerId").asString());
+            UUID userId = UUID.fromString(subject);
+            UUID customerId = UUID.fromString(customerIdClaim);
             return new AuthenticatedUser(userId, customerId);
         } catch (JWTVerificationException | IllegalArgumentException exception) {
             return null;
