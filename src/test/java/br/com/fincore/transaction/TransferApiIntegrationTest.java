@@ -5,6 +5,7 @@ import com.auth0.jwt.algorithms.Algorithm;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.QueueDispatcher;
+import okhttp3.mockwebserver.RecordedRequest;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -95,16 +96,97 @@ class TransferApiIntegrationTest {
         enqueueValidAccounts();
         String body = transferBody("125.50");
 
-        HttpResponse<String> first = postTransfer("payment-2026-001", body);
+        JsonNode first = objectMapper.readTree(
+                postTransfer("payment-2026-001", body).body());
+        UUID transferId = UUID.fromString(first.path("transferId").asText());
+        ACCOUNT_SERVER.enqueue(movementResponse(transferId, "DEBIT", "374.50"));
+        ACCOUNT_SERVER.enqueue(movementResponse(transferId, "CREDIT", "625.50"));
         HttpResponse<String> retry = postTransfer("payment-2026-001", body);
-        JsonNode firstBody = objectMapper.readTree(first.body());
         JsonNode retryBody = objectMapper.readTree(retry.body());
 
-        assertThat(first.statusCode()).isEqualTo(201);
-        assertThat(firstBody.path("status").asText()).isEqualTo("CREATED");
-        assertThat(firstBody.path("transferId").asText()).isNotBlank();
+        assertThat(first.path("status").asText()).isEqualTo("CREATED");
+        assertThat(first.path("transferId").asText()).isNotBlank();
         assertThat(retry.statusCode()).isEqualTo(201);
-        assertThat(retryBody).isEqualTo(firstBody);
+        assertThat(retryBody.path("status").asText()).isEqualTo("COMPLETED");
+        assertThat(retryBody.path("transferId").asText()).isEqualTo(first.path("transferId").asText());
+    }
+
+    @Test
+    void successfulTransferCompletesExactlyOnceAndIsQueryableById() throws Exception {
+        enqueueValidAccounts();
+        String body = transferBody("125.50");
+
+        JsonNode accepted = objectMapper.readTree(
+                postTransfer("payment-2026-021", body).body());
+        UUID transferId = UUID.fromString(accepted.path("transferId").asText());
+        int requestsBeforeProcessing = ACCOUNT_SERVER.getRequestCount();
+        ACCOUNT_SERVER.takeRequest();
+        ACCOUNT_SERVER.takeRequest();
+
+        ACCOUNT_SERVER.enqueue(movementResponse(transferId, "DEBIT", "374.50"));
+        ACCOUNT_SERVER.enqueue(movementResponse(transferId, "CREDIT", "625.50"));
+
+        HttpResponse<String> processed = postTransfer("payment-2026-021", body);
+        HttpResponse<String> processedAgain = postTransfer("payment-2026-021", body);
+        HttpResponse<String> queried = getTransfer(transferId);
+
+        assertThat(processed.statusCode()).isEqualTo(201);
+        assertThat(objectMapper.readTree(processed.body()).path("status").asText())
+                .isEqualTo("COMPLETED");
+        assertThat(processedAgain.statusCode()).isEqualTo(201);
+        assertThat(objectMapper.readTree(processedAgain.body()).path("status").asText())
+                .isEqualTo("COMPLETED");
+        assertThat(queried.statusCode()).isEqualTo(200);
+
+        JsonNode transfer = objectMapper.readTree(queried.body());
+        assertThat(transfer.path("transferId").asText()).isEqualTo(transferId.toString());
+        assertThat(transfer.path("amount").decimalValue()).isEqualByComparingTo("125.50");
+        assertThat(transfer.path("currency").asText()).isEqualTo("BRL");
+        assertThat(transfer.path("status").asText()).isEqualTo("COMPLETED");
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT status FROM transfers WHERE id = ?", String.class, transferId))
+                .isEqualTo("COMPLETED");
+        assertThat(ACCOUNT_SERVER.getRequestCount()).isEqualTo(requestsBeforeProcessing + 2);
+
+        RecordedRequest debit = ACCOUNT_SERVER.takeRequest();
+        RecordedRequest credit = ACCOUNT_SERVER.takeRequest();
+        String debitBody = debit.getBody().readUtf8();
+        String creditBody = credit.getBody().readUtf8();
+        assertThat(debit.getPath()).endsWith("/api/v1/accounts/" + SOURCE_ID + "/debit");
+        assertThat(credit.getPath()).endsWith("/api/v1/accounts/" + DESTINATION_ID + "/credit");
+        assertThat(debitBody).contains("\"amount\":125.5000", "\"currency\":\"BRL\"");
+        assertThat(creditBody).contains("\"amount\":125.5000", "\"currency\":\"BRL\"");
+        UUID debitCommandId = UUID.fromString(objectMapper.readTree(debitBody).path("commandId").asText());
+        UUID creditCommandId = UUID.fromString(objectMapper.readTree(creditBody).path("commandId").asText());
+        assertThat(debitCommandId).isEqualTo(UUID.nameUUIDFromBytes(
+                ("fincore-transfer:" + transferId + ":DEBIT").getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        assertThat(creditCommandId).isEqualTo(UUID.nameUUIDFromBytes(
+                ("fincore-transfer:" + transferId + ":CREDIT").getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    }
+
+    @Test
+    void retryFromProcessingRemainsMonotonicAndDoesNotAdvanceToCompletedBeforeBothMovements() throws Exception {
+        enqueueValidAccounts();
+        String body = transferBody("125.50");
+
+        JsonNode accepted = objectMapper.readTree(
+                postTransfer("payment-2026-022", body).body());
+        UUID transferId = UUID.fromString(accepted.path("transferId").asText());
+        ACCOUNT_SERVER.takeRequest();
+        ACCOUNT_SERVER.takeRequest();
+        jdbcTemplate.update("UPDATE transfers SET status = 'PROCESSING' WHERE id = ?", transferId);
+
+        ACCOUNT_SERVER.enqueue(movementResponse(transferId, "DEBIT", "374.50"));
+        ACCOUNT_SERVER.enqueue(movementResponse(transferId, "CREDIT", "625.50"));
+
+        HttpResponse<String> retried = postTransfer("payment-2026-022", body);
+
+        assertThat(retried.statusCode()).isEqualTo(201);
+        assertThat(objectMapper.readTree(retried.body()).path("status").asText())
+                .isEqualTo("COMPLETED");
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT status FROM transfers WHERE id = ?", String.class, transferId))
+                .isEqualTo("COMPLETED");
     }
 
     @Test
@@ -139,6 +221,9 @@ class TransferApiIntegrationTest {
         Instant acceptedAt = clock.instant();
         JsonNode original = objectMapper.readTree(
                 postTransfer("payment-2026-018", transferBody("125.50")).body());
+        UUID transferId = UUID.fromString(original.path("transferId").asText());
+        ACCOUNT_SERVER.enqueue(movementResponse(transferId, "DEBIT", "374.50"));
+        ACCOUNT_SERVER.enqueue(movementResponse(transferId, "CREDIT", "625.50"));
 
         clock.set(acceptedAt.plusSeconds(7 * 24 * 60 * 60L - 1));
         JsonNode beforeExpiry = objectMapper.readTree(
@@ -342,6 +427,15 @@ class TransferApiIntegrationTest {
         return URI.create("http://localhost:" + port + "/fincore/api/v1/transfers");
     }
 
+    private HttpResponse<String> getTransfer(UUID transferId) throws Exception {
+        HttpRequest request = HttpRequest.newBuilder(
+                        URI.create("http://localhost:" + port + "/fincore/api/v1/transfers/" + transferId))
+                .header("Authorization", "Bearer " + userToken(USER_ID))
+                .GET()
+                .build();
+        return HTTP_CLIENT.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
     private String userToken(UUID userId) {
         return JWT.create()
                 .withIssuer("api-fincore")
@@ -391,6 +485,21 @@ class TransferApiIntegrationTest {
                         }
                         """.formatted(accountId, currency, balance,
                         eligible ? "ACTIVE" : "BLOCKED", eligible));
+    }
+
+    private static MockResponse movementResponse(UUID transferId, String operation, String balance) {
+        UUID commandId = UUID.nameUUIDFromBytes(
+                ("fincore-transfer:" + transferId + ":" + operation).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return new MockResponse()
+                .addHeader("Content-Type", "application/json")
+                .setBody("""
+                        {
+                          "commandId": "%s",
+                          "status": "APPLIED",
+                          "balance": %s,
+                          "reason": null
+                        }
+                        """.formatted(commandId, balance));
     }
 
     @TestConfiguration

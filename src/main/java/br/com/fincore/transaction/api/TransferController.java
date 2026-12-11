@@ -15,6 +15,10 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+
+import java.util.UUID;
 
 @Validated
 @RestController
@@ -35,5 +39,11 @@ public class TransferController {
             @Valid @RequestBody CreateTransferRequest request) {
         return ResponseEntity.status(HttpStatus.CREATED)
                 .body(transferService.accept(user, authorization, idempotencyKey, request));
+    }
+
+    @GetMapping("/{transferId}")
+    public TransferResponse find(@AuthenticationPrincipal AuthenticatedUser user,
+                                 @PathVariable UUID transferId) {
+        return transferService.find(transferId, user);
     }
 }

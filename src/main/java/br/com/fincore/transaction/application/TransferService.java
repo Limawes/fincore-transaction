@@ -73,7 +73,7 @@ public class TransferService {
                 if (!record.payloadHash().equals(payloadHash)) {
                     throw new IdempotencyConflictException(idempotencyKey);
                 }
-                return record.toResponse();
+                return process(record, authorization);
             }
             repository.deleteIdempotency(user.userId(), idempotencyKey);
         }
@@ -99,6 +99,64 @@ public class TransferService {
 
         return new TransferResponse(transferId, request.sourceAccountId(), request.destinationAccountId(),
                 amount, currency, INITIAL_STATUS, createdAt);
+    }
+
+    @Transactional(readOnly = true)
+    public TransferResponse find(UUID transferId, AuthenticatedUser user) {
+        return repository.findTransfer(transferId, user.customerId())
+                .map(TransferRepository.TransferRecord::toResponse)
+                .orElseThrow(() -> new TransferRejectedException("TRANSFER_NOT_FOUND",
+                        "The transfer was not found."));
+    }
+
+    @Transactional
+    public TransferResponse process(TransferRepository.IdempotencyRecord record,
+                                    String authorization) {
+        Optional<TransferRepository.TransferRecord> transfer =
+                repository.lockTransfer(record.transferId());
+        if (transfer.isEmpty()) {
+            throw new TransferRejectedException("TRANSFER_NOT_FOUND",
+                    "The transfer was not found.");
+        }
+
+        TransferRepository.TransferRecord current = transfer.get();
+        if ("COMPLETED".equals(current.status())) {
+            return current.toResponse();
+        }
+        if ("FAILED".equals(current.status())) {
+            return current.toResponse();
+        }
+
+        if ("CREATED".equals(current.status())) {
+            repository.transitionTransfer(record.transferId(), "CREATED", "PROCESSING");
+        }
+
+        UUID debitCommandId = UUID.nameUUIDFromBytes(
+                ("fincore-transfer:" + record.transferId() + ":DEBIT").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        AccountClient.MovementResult debit = accountClient.debit(
+                record.sourceAccountId(), debitCommandId, record.amount(),
+                record.currency(), authorization);
+        if (!"APPLIED".equals(debit.status())) {
+            throw new AccountServiceUnavailableException(
+                    "The source account debit could not be confirmed.", null);
+        }
+
+        UUID creditCommandId = UUID.nameUUIDFromBytes(
+                ("fincore-transfer:" + record.transferId() + ":CREDIT").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        AccountClient.MovementResult credit = accountClient.credit(
+                record.destinationAccountId(), creditCommandId, record.amount(),
+                record.currency(), authorization);
+        if (!"APPLIED".equals(credit.status())) {
+            throw new AccountServiceUnavailableException(
+                    "The destination account credit could not be confirmed.", null);
+        }
+
+        repository.transitionTransfer(record.transferId(), "PROCESSING", "COMPLETED");
+        repository.updateIdempotencyStatus(record.transferId(), "COMPLETED");
+        return repository.findTransfer(record.transferId(), null)
+                .map(TransferRepository.TransferRecord::toResponse)
+                .orElseThrow(() -> new TransferRejectedException("TRANSFER_NOT_FOUND",
+                        "The transfer was not found."));
     }
 
     private void validateAccounts(AccountDetails source, AccountDetails destination,

@@ -88,6 +88,61 @@ public class TransferRepository {
                 Timestamp.from(createdAt), Timestamp.from(createdAt), Timestamp.from(expiresAt));
     }
 
+    public Optional<TransferRecord> lockTransfer(UUID transferId) {
+        List<TransferRecord> records = jdbcTemplate.query(
+                "SELECT id, source_account_id, destination_account_id, amount, currency, status, created_at "
+                        + "FROM transfers WHERE id = ? FOR UPDATE",
+                (resultSet, rowNumber) -> new TransferRecord(
+                        resultSet.getObject("id", UUID.class),
+                        resultSet.getObject("source_account_id", UUID.class),
+                        resultSet.getObject("destination_account_id", UUID.class),
+                        resultSet.getBigDecimal("amount"),
+                        resultSet.getString("currency"),
+                        resultSet.getString("status"),
+                        resultSet.getTimestamp("created_at").toInstant()),
+                transferId);
+        return records.stream().findFirst();
+    }
+
+    public Optional<TransferRecord> findTransfer(UUID transferId, UUID customerId) {
+        List<TransferRecord> records = customerId == null
+                ? jdbcTemplate.query(
+                        "SELECT id, source_account_id, destination_account_id, amount, currency, status, created_at "
+                                + "FROM transfers WHERE id = ?",
+                        transferRowMapper(), transferId)
+                : jdbcTemplate.query(
+                        "SELECT id, source_account_id, destination_account_id, amount, currency, status, created_at "
+                                + "FROM transfers WHERE id = ? AND customer_id = ?",
+                        transferRowMapper(), transferId, customerId);
+        return records.stream().findFirst();
+    }
+
+    private org.springframework.jdbc.core.RowMapper<TransferRecord> transferRowMapper() {
+        return (resultSet, rowNumber) -> new TransferRecord(
+                resultSet.getObject("id", UUID.class),
+                resultSet.getObject("source_account_id", UUID.class),
+                resultSet.getObject("destination_account_id", UUID.class),
+                resultSet.getBigDecimal("amount"),
+                resultSet.getString("currency"),
+                resultSet.getString("status"),
+                resultSet.getTimestamp("created_at").toInstant());
+    }
+
+    public void transitionTransfer(UUID transferId, String fromStatus, String toStatus) {
+        int updated = jdbcTemplate.update(
+                "UPDATE transfers SET status = ? WHERE id = ? AND status = ?",
+                toStatus, transferId, fromStatus);
+        if (updated == 0) {
+            throw new IllegalStateException("Transfer state transition is not permitted.");
+        }
+    }
+
+    public void updateIdempotencyStatus(UUID transferId, String status) {
+        jdbcTemplate.update(
+                "UPDATE transfer_idempotency SET response_status = ? WHERE transfer_id = ?",
+                status, transferId);
+    }
+
     public boolean reserveLimit(String bucketType, String currency, Instant bucketStart,
                                BigDecimal amount, BigDecimal maximum) {
         List<BigDecimal> updatedAmount = jdbcTemplate.query(
@@ -129,6 +184,15 @@ public class TransferRepository {
                                     UUID destinationAccountId, BigDecimal amount, String currency,
                                     String status, Instant createdAt, Instant expiresAt) {
 
+        public TransferResponse toResponse() {
+            return new TransferResponse(transferId, sourceAccountId, destinationAccountId,
+                    amount, currency, status, createdAt);
+        }
+    }
+
+    public record TransferRecord(UUID transferId, UUID sourceAccountId, UUID destinationAccountId,
+                                 BigDecimal amount, String currency, String status,
+                                 Instant createdAt) {
         public TransferResponse toResponse() {
             return new TransferResponse(transferId, sourceAccountId, destinationAccountId,
                     amount, currency, status, createdAt);

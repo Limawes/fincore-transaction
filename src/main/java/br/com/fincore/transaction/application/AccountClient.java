@@ -48,4 +48,47 @@ public class AccountClient {
     public record AccountDetails(UUID id, String currency, BigDecimal balance, String status,
                                  boolean eligibleForFinancialOperations) {
     }
+
+    public MovementResult debit(UUID accountId, UUID commandId, BigDecimal amount,
+                                String currency, String authorization) {
+        return movement("/api/v1/accounts/{accountId}/debit",
+                accountId, commandId, amount, currency, authorization);
+    }
+
+    public MovementResult credit(UUID accountId, UUID commandId, BigDecimal amount,
+                                 String currency, String authorization) {
+        return movement("/api/v1/accounts/{accountId}/credit",
+                accountId, commandId, amount, currency, authorization);
+    }
+
+    private MovementResult movement(String path, UUID accountId, UUID commandId,
+                                    BigDecimal amount, String currency, String authorization) {
+        try {
+            MovementResult result = restClient.post()
+                    .uri(path, accountId)
+                    .header("Authorization", authorization)
+                    .body(new MovementRequest(commandId, amount, currency))
+                    .retrieve()
+                    .onStatus(HttpStatusCode::isError, (request, response) -> {
+                        throw new AccountServiceUnavailableException(
+                                "Account service rejected the transfer movement.", null);
+                    })
+                    .body(MovementResult.class);
+            if (result == null || !commandId.equals(result.commandId())) {
+                throw new AccountServiceUnavailableException(
+                        "Account service returned an invalid movement response.", null);
+            }
+            return result;
+        } catch (AccountServiceUnavailableException exception) {
+            throw exception;
+        } catch (RestClientException exception) {
+            throw new AccountServiceUnavailableException("Could not execute the transfer movement.", exception);
+        }
+    }
+
+    public record MovementRequest(UUID commandId, BigDecimal amount, String currency) {
+    }
+
+    public record MovementResult(UUID commandId, String status, BigDecimal balance, String reason) {
+    }
 }
